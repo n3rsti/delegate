@@ -1,0 +1,23 @@
+# build output
+/bin/
+/dist/
+
+# go
+*.test
+*.out
+coverage.*
+
+# delegate state when dogfooding on this repo
+/.delegate/
+
+# nix / direnv
+/result
+/result-*
+.direnv/
+
+# editors / os
+.idea/
+.vscode/
+*.swp
+.DS_Store
+*:Zone.Identifier
