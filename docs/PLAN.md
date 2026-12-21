@@ -162,6 +162,11 @@ The opencode v2 TUI has no `--agent` flag (only `opencode run` does), so the wor
 through `default_agent` in `<repo>-wt/opencode.jsonc`. Verified on opencode v2.4.1: a session
 started in `<repo>-wt/T1-x/` loads that file.
 
+The orchestrator is picked the same way, but without touching tracked files: `init` writes
+`.delegate/opencode.jsonc` with `{ "default_agent": "orchestrator" }` and `delegate start` runs
+opencode with `OPENCODE_CONFIG` pointing at it (also verified on v2.4.1). A committed
+`opencode.json` in the repo would leak into every worktree, so it is not used for this.
+
 Example `config.yaml`:
 
 ```yaml
