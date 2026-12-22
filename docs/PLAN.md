@@ -114,7 +114,8 @@ git**, not the `delegate` binary:
 2. The orchestrator brings those commits onto the handoff's `target_branch` (cherry-pick or
    fast-forward merge).
 3. `delegate close <id>` does the bookkeeping: it refuses if the worktree still has changes or
-   the target branch doesn't contain the `agent/...` commits, otherwise it marks the handoff
+   the target branch doesn't contain the changes of the `agent/...` branch (merging the branch
+   into the target would change something), otherwise it marks the handoff
    `done`, closes the tab, removes the worktree and deletes the `agent/...` branch.
 
 Conflicts are not expected: the orchestrator splits work so that no two handoffs running in
@@ -142,6 +143,7 @@ Stored in `.delegate/commit-rules.md` and given to the orchestrator. Default (Mi
 │   ├── handoffs/            # T1-<slug>.md ...
 │   └── reports/             # T1-<slug>.md ...
 └── .opencode/               # committed, so every worktree has the same agents and prompts
+    ├── opencode.jsonc       # { "default_agent": "orchestrator" }, excluded, main repo only
     ├── agents/              # generated agent definitions (orchestrator, worker, researcher)
     └── commands/            # generated reusable prompts (see section 6)
 
@@ -163,14 +165,24 @@ through `default_agent` in `<repo>-wt/opencode.jsonc`. Verified on opencode v2.4
 started in `<repo>-wt/T1-x/` loads that file.
 
 The orchestrator is picked the same way, but without touching tracked files: `init` writes
-`.delegate/opencode.jsonc` with `{ "default_agent": "orchestrator" }` and `delegate start` runs
-opencode with `OPENCODE_CONFIG` pointing at it (also verified on v2.4.1). A committed
-`opencode.json` in the repo would leak into every worktree, so it is not used for this.
+`<repo>/.opencode/opencode.jsonc` with `{ "default_agent": "orchestrator" }` and lists
+`/.opencode/opencode.jsonc` in `.git/info/exclude`, so the rest of `.opencode/` stays committed
+but this file never reaches a worktree. opencode loads it after `<repo>/opencode.json(c)`, so it
+wins over a repo's own config, and `delegate start` runs plain `opencode`. `OPENCODE_CONFIG`
+does not work for this: the TUI is a client of the shared background service, which resolves
+config without seeing the TUI's environment (verified on v2.4.1).
+
+A repo that commits a root `opencode.json(c)` setting `default_agent` breaks the worker side:
+that file is in every worktree and wins over `<repo>-wt/opencode.jsonc`. `init` warns about it.
+
+`dispatch` runs `opencode debug agents` in the worktree before `opencode --prompt`. Without that
+warm-up the service can handle the prompt before `default_agent` is applied for the new
+directory, and the worker starts as the Build agent (seen on v2.4.1).
 
 Example `config.yaml`:
 
 ```yaml
-diff_command: "hunk"               # or "lazygit", "git diff", any command run in the worktree
+diff_command: "hunk"               # or "lazygit", any command run in the worktree, "" for the built-in loop
 agents:
   orchestrator: { model: <model id> }
   worker:       { model: <model id> }
@@ -181,7 +193,7 @@ agents:
 
 | Command | Used by | Description |
 |---|---|---|
-| `delegate init` | human | Runs `git init` if needed, creates `.delegate/` and `<repo>-wt/opencode.jsonc`, asks for the diff command and a model per agent (from `opencode models`), writes `.opencode/agents/` |
+| `delegate init` | human | Runs `git init` if needed, creates `.delegate/` and `<repo>-wt/opencode.jsonc`, asks for the diff command and a model per agent (from `opencode models`), writes `.opencode/agents/` and the excluded `.opencode/opencode.jsonc` |
 | `delegate start` | human | Starts the orchestrator. Inside tmux it reuses the current session (new window). Outside tmux it creates a session named after the repo and attaches |
 | `delegate status` | both | Lists handoffs with status, and "report ready" when a report exists |
 | `delegate show <id>` | both | Prints the handoff, its worktree path and its report if there is one |
@@ -223,8 +235,10 @@ Keep it small:
   command), split right (dir, command), close tab. tmux is the only implementation.
 - opencode is called directly (`opencode --prompt ...` in the tab, `opencode models` in `init`),
   no runtime interface.
-- The diff viewer is just `diff_command` from the config, run in the right split. If it isn't
-  installed, fall back to a `git status` / `git diff --stat` loop.
+- The diff viewer is just `diff_command` from the config, run in the right split. If it is empty
+  or not installed, fall back to a `git status` / `git diff --stat` loop. `init` defaults to
+  `lazygit` or `hunk` if installed, else the loop (`git diff` is not offered: it exits when
+  you leave the pager, which closes the split).
 
 ## 8. Decisions made
 - Approval happens in the orchestrator's opencode session, after the human reviews the worker's diff.
