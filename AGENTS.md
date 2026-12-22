@@ -10,3 +10,6 @@ Check docs and plans from ./docs/ before working.
 ## Checks
 - `make build`, `make test` and `make lint` must pass before handing work back.
 - Run `gofmt` on changed files.
+
+## Commits
+Use conventional commits notation
