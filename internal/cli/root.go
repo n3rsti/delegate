@@ -7,11 +7,13 @@ import "github.com/spf13/cobra"
 var Version = "dev"
 
 func NewRootCmd() *cobra.Command {
-	return &cobra.Command{
+	root := &cobra.Command{
 		Use:           "delegate",
 		Short:         "Run multi-agent coding workflows: plan, dispatch workers, review, commit",
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.AddCommand(newHandoffCmd(), newStatusCmd(), newShowCmd())
+	return root
 }
