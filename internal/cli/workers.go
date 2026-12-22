@@ -1,0 +1,199 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/n3rsti/delegate/internal/config"
+	"github.com/n3rsti/delegate/internal/handoff"
+	"github.com/n3rsti/delegate/internal/mux"
+	"github.com/n3rsti/delegate/internal/project"
+	"github.com/spf13/cobra"
+)
+
+// fallbackDiff runs in the right split when diff_command is not installed.
+const fallbackDiff = "while :; do clear; git -c color.ui=always status -s; echo; git -c color.ui=always diff --stat; sleep 2; done"
+
+// workerScript starts the worker with the prompt in $1. On a directory the
+// opencode background service has not loaded yet, `opencode --prompt` often
+// sends the prompt before default_agent is applied, so the worker runs as the
+// build agent. Loading the agents for the worktree first avoids that (seen on
+// opencode v2.4.1).
+const workerScript = `opencode debug agents >/dev/null 2>&1; exec opencode --prompt "$1"`
+
+// git runs git in dir and returns its trimmed output.
+func git(dir string, args ...string) (string, error) {
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func newStartCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "start",
+		Short: "Open the orchestrator in a tmux window",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			p, err := openProject()
+			if err != nil {
+				return err
+			}
+			m, err := mux.NewTmux(filepath.Base(p.Root))
+			if err != nil {
+				return err
+			}
+			// The orchestrator is the default agent through an excluded
+			// <repo>/opencode.jsonc written by init.
+			if err := m.OpenTab("orchestrator", p.Root, []string{"opencode"}); err != nil {
+				return err
+			}
+			return m.Attach()
+		},
+	}
+}
+
+// handoffCmd builds a command that runs fn on the handoffs given as arguments.
+// It checks that every handoff has one of the allowed statuses before running
+// fn on any of them.
+func handoffCmd(use, short string, allowed []string, fn func(project.Paths, mux.Multiplexer, *handoff.Handoff) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p, err := openProject()
+			if err != nil {
+				return err
+			}
+			hs := make([]*handoff.Handoff, len(args))
+			for i, id := range args {
+				if hs[i], err = handoff.Find(p.HandoffsDir, id); err != nil {
+					return err
+				}
+				if !slices.Contains(allowed, hs[i].Status) {
+					return fmt.Errorf("%s: status is %s, want %s", hs[i].ID, hs[i].Status, strings.Join(allowed, " or "))
+				}
+			}
+			m, err := mux.NewTmux(filepath.Base(p.Root))
+			if err != nil {
+				return err
+			}
+			for _, h := range hs {
+				if err := fn(p, m, h); err != nil {
+					return fmt.Errorf("%s: %w", h.ID, err)
+				}
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", h.ID, h.Status); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func newDispatchCmd() *cobra.Command {
+	var base string
+	cmd := handoffCmd("dispatch <id>...", "Start a worker for each pending handoff in its own worktree and tab",
+		[]string{handoff.Pending},
+		func(p project.Paths, m mux.Multiplexer, h *handoff.Handoff) error {
+			cfg, err := config.Load(p.ConfigPath)
+			if err != nil {
+				return err
+			}
+			return dispatch(p, m, h, base, cfg.DiffCommand)
+		})
+	cmd.Flags().StringVar(&base, "base", "HEAD", "ref the worktree branch starts from")
+	return cmd
+}
+
+func newCloseCmd() *cobra.Command {
+	return handoffCmd("close <id>", "Mark a landed handoff done and remove its tab, worktree and branch",
+		[]string{handoff.Running}, closeHandoff)
+}
+
+func newRejectCmd() *cobra.Command {
+	return handoffCmd("reject <id>", "Mark a handoff rejected and discard its tab, worktree and branch",
+		[]string{handoff.Pending, handoff.Running}, reject)
+}
+
+func dispatch(p project.Paths, m mux.Multiplexer, h *handoff.Handoff, base, diffCmd string) error {
+	wt := p.Worktree(h.Name())
+	if _, err := git(p.Root, "worktree", "add", "-q", "-b", project.Branch(h.Name()), wt, base); err != nil {
+		return err
+	}
+	prompt := fmt.Sprintf("Read %s and do that task in this worktree (%s). "+
+		"Do not commit or stage anything; leave all changes unstaged for review. "+
+		"When finished, write your report to %s: what you changed and why, "+
+		"what you verified (commands and results), open questions, suggested follow-ups.",
+		h.Path, wt, p.Report(h.Name()))
+	diff := []string{"sh", "-c", fallbackDiff}
+	if f := strings.Fields(diffCmd); len(f) > 0 {
+		if _, err := exec.LookPath(f[0]); err == nil {
+			diff[2] = diffCmd
+		}
+	}
+	err := m.OpenTab(h.ID, wt, []string{"sh", "-c", workerScript, "sh", prompt})
+	if err == nil {
+		err = m.SplitRight(h.ID, wt, diff)
+	}
+	if err != nil {
+		return errors.Join(err, teardown(p, m, h, true))
+	}
+	h.Status = handoff.Running
+	return h.Save()
+}
+
+func closeHandoff(p project.Paths, m mux.Multiplexer, h *handoff.Handoff) error {
+	wt := p.Worktree(h.Name())
+	if out, err := git(wt, "status", "--porcelain"); err != nil {
+		return err
+	} else if out != "" {
+		return fmt.Errorf("%s has uncommitted changes:\n%s", wt, out)
+	}
+	// git cherry marks with + the commits whose change is not on the target
+	// branch, so cherry-picked and merged work both count as landed.
+	out, err := git(p.Root, "cherry", h.TargetBranch, project.Branch(h.Name()))
+	if err != nil {
+		return err
+	}
+	if strings.Contains("\n"+out, "\n+") {
+		return fmt.Errorf("%s has commits not on %s:\n%s", project.Branch(h.Name()), h.TargetBranch, out)
+	}
+	if err := teardown(p, m, h, false); err != nil {
+		return err
+	}
+	h.Status = handoff.Done
+	return h.Save()
+}
+
+func reject(p project.Paths, m mux.Multiplexer, h *handoff.Handoff) error {
+	if h.Status == handoff.Running {
+		if err := teardown(p, m, h, true); err != nil {
+			return err
+		}
+	}
+	h.Status = handoff.Rejected
+	return h.Save()
+}
+
+// teardown closes the handoff's tab, removes its worktree and deletes its branch.
+func teardown(p project.Paths, m mux.Multiplexer, h *handoff.Handoff, force bool) error {
+	if err := m.CloseTab(h.ID); err != nil {
+		return err
+	}
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	if _, err := git(p.Root, append(args, p.Worktree(h.Name()))...); err != nil {
+		return err
+	}
+	_, err := git(p.Root, "branch", "-D", project.Branch(h.Name()))
+	return err
+}

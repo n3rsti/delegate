@@ -16,5 +16,6 @@ func NewRootCmd() *cobra.Command {
 	}
 	root.AddCommand(newInitCmd())
 	root.AddCommand(newHandoffCmd(), newStatusCmd(), newShowCmd())
+	root.AddCommand(newStartCmd(), newDispatchCmd(), newCloseCmd(), newRejectCmd())
 	return root
 }
