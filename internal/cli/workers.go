@@ -3,6 +3,8 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -29,7 +31,7 @@ const workerScript = `opencode debug agents >/dev/null 2>&1; exec opencode --pro
 func git(dir string, args ...string) (string, error) {
 	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -49,7 +51,7 @@ func newStartCmd() *cobra.Command {
 				return err
 			}
 			// The orchestrator is the default agent through an excluded
-			// <repo>/opencode.jsonc written by init.
+			// <repo>/.opencode/opencode.jsonc written by init.
 			if err := m.OpenTab("orchestrator", p.Root, []string{"opencode"}); err != nil {
 				return err
 			}
@@ -143,7 +145,8 @@ func dispatch(p project.Paths, m mux.Multiplexer, h *handoff.Handoff, base, diff
 		err = m.SplitRight(h.ID, wt, diff)
 	}
 	if err != nil {
-		return errors.Join(err, teardown(p, m, h, true))
+		tabErr, tdErr := teardown(p, m, h, true)
+		return errors.Join(err, tabErr, tdErr)
 	}
 	h.Status = handoff.Running
 	return h.Save()
@@ -156,44 +159,64 @@ func closeHandoff(p project.Paths, m mux.Multiplexer, h *handoff.Handoff) error 
 	} else if out != "" {
 		return fmt.Errorf("%s has uncommitted changes:\n%s", wt, out)
 	}
-	// git cherry marks with + the commits whose change is not on the target
-	// branch, so cherry-picked and merged work both count as landed.
-	out, err := git(p.Root, "cherry", h.TargetBranch, project.Branch(h.Name()))
+	// The work landed if merging the branch into the target changes nothing.
+	// Unlike git cherry this does not depend on the context lines around a
+	// change, so a cherry-pick next to other new lines on the target counts too.
+	branch := project.Branch(h.Name())
+	// rev-parse also checks both refs: merge-tree exits 1 for an unknown ref,
+	// the same as for a conflict.
+	refs, err := git(p.Root, "rev-parse", h.TargetBranch+"^{tree}", branch+"^{commit}")
 	if err != nil {
 		return err
 	}
-	if strings.Contains("\n"+out, "\n+") {
-		return fmt.Errorf("%s has commits not on %s:\n%s", project.Branch(h.Name()), h.TargetBranch, out)
-	}
-	if err := teardown(p, m, h, false); err != nil {
+	want, _, _ := strings.Cut(refs, "\n")
+	// Now exit 1 can only be a conflict, which means the work is not there.
+	got, err := git(p.Root, "merge-tree", "--write-tree", h.TargetBranch, branch)
+	if ee := (*exec.ExitError)(nil); err != nil && (!errors.As(err, &ee) || ee.ExitCode() != 1) {
 		return err
 	}
+	if err != nil || got != want {
+		return fmt.Errorf("%s has changes not on %s", branch, h.TargetBranch)
+	}
+	tabErr, err := teardown(p, m, h, false)
+	if err != nil {
+		return errors.Join(tabErr, err)
+	}
 	h.Status = handoff.Done
-	return h.Save()
+	return errors.Join(tabErr, h.Save())
 }
 
 func reject(p project.Paths, m mux.Multiplexer, h *handoff.Handoff) error {
+	var tabErr, err error
 	if h.Status == handoff.Running {
-		if err := teardown(p, m, h, true); err != nil {
-			return err
-		}
+		tabErr, err = teardown(p, m, h, true)
+	}
+	if err != nil {
+		return errors.Join(tabErr, err)
 	}
 	h.Status = handoff.Rejected
-	return h.Save()
+	return errors.Join(tabErr, h.Save())
 }
 
-// teardown closes the handoff's tab, removes its worktree and deletes its branch.
-func teardown(p project.Paths, m mux.Multiplexer, h *handoff.Handoff, force bool) error {
-	if err := m.CloseTab(h.ID); err != nil {
-		return err
+// teardown closes the handoff's tab, removes its worktree and deletes its
+// branch. It tries every step even when an earlier one fails, so a broken tmux
+// does not leave a worktree and branch that block the next dispatch. A
+// worktree or branch that is already gone counts as removed. The tab error is
+// returned apart, since the handoff's status can still be saved without it.
+func teardown(p project.Paths, m mux.Multiplexer, h *handoff.Handoff, force bool) (tabErr, err error) {
+	tabErr = m.CloseTab(h.ID)
+	wt := p.Worktree(h.Name())
+	if _, e := os.Stat(wt); !errors.Is(e, fs.ErrNotExist) {
+		args := []string{"worktree", "remove"}
+		if force {
+			args = append(args, "--force")
+		}
+		_, err = git(p.Root, append(args, wt)...)
 	}
-	args := []string{"worktree", "remove"}
-	if force {
-		args = append(args, "--force")
+	branch := project.Branch(h.Name())
+	if _, e := git(p.Root, "rev-parse", "--verify", "-q", "refs/heads/"+branch); e == nil {
+		_, e = git(p.Root, "branch", "-D", branch)
+		err = errors.Join(err, e)
 	}
-	if _, err := git(p.Root, append(args, p.Worktree(h.Name()))...); err != nil {
-		return err
-	}
-	_, err := git(p.Root, "branch", "-D", project.Branch(h.Name()))
-	return err
+	return tabErr, err
 }
