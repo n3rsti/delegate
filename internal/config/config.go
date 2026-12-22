@@ -12,12 +12,14 @@ type Agent struct {
 }
 
 type Config struct {
-	DiffCommand string           `yaml:"diff_command"` // run in the worktree, right split
+	// DiffCommand runs in the worktree, right split. Empty runs the built-in
+	// git status / git diff --stat loop.
+	DiffCommand string           `yaml:"diff_command"`
 	Agents      map[string]Agent `yaml:"agents"`
 }
 
 func Default() Config {
-	return Config{DiffCommand: "git diff", Agents: map[string]Agent{}}
+	return Config{Agents: map[string]Agent{}}
 }
 
 // Load reads the config at path. Fields missing from the file keep their defaults.

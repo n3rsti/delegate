@@ -78,9 +78,17 @@ func TestInitNonInteractive(t *testing.T) {
 			t.Errorf("%s missing", d)
 		}
 	}
-	if got := read(t, filepath.Join(root, ".git/info/exclude")); strings.Count(got, ".delegate/\n") != 1 {
-		t.Errorf("exclude = %q", got)
+	excluded := func() {
+		t.Helper()
+		got := read(t, filepath.Join(root, ".git/info/exclude"))
+		if strings.Count(got, "\n.delegate/\n") != 1 || strings.Count(got, "\n/.opencode/opencode.jsonc\n") != 1 {
+			t.Errorf("exclude = %q", got)
+		}
+		if out := run(t, root, "status", "--porcelain", "-uall"); strings.Contains(out, "opencode.jsonc") || !strings.Contains(out, ".opencode/agents/worker.md") {
+			t.Errorf("git status = %q", out)
+		}
 	}
+	excluded()
 	cfg, err := config.Load(filepath.Join(root, ".delegate/config.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -91,8 +99,8 @@ func TestInitNonInteractive(t *testing.T) {
 	if !strings.HasPrefix(read(t, filepath.Join(root, ".delegate/commit-rules.md")), "# Commit rules") {
 		t.Error("commit rules not written")
 	}
-	if got := read(t, filepath.Join(root, ".delegate/opencode.jsonc")); !strings.Contains(got, `"default_agent": "orchestrator"`) {
-		t.Errorf(".delegate/opencode.jsonc = %q", got)
+	if got := read(t, filepath.Join(root, ".opencode/opencode.jsonc")); !strings.Contains(got, `"default_agent": "orchestrator"`) {
+		t.Errorf(".opencode/opencode.jsonc = %q", got)
 	}
 	if got := read(t, filepath.Join(root+"-wt", "opencode.jsonc")); !strings.Contains(got, `"default_agent": "worker"`) {
 		t.Errorf("wt opencode.jsonc = %q", got)
@@ -112,12 +120,49 @@ func TestInitNonInteractive(t *testing.T) {
 	if read(t, worker) != "edited" {
 		t.Error("second run overwrote worker.md without --force")
 	}
-	if got := read(t, filepath.Join(root, ".git/info/exclude")); strings.Count(got, ".delegate/\n") != 1 {
-		t.Errorf("exclude after rerun = %q", got)
-	}
+	excluded()
 	runInit(t, root, "", append(args, "--force")...)
 	if read(t, worker) == "edited" {
 		t.Error("--force did not overwrite worker.md")
+	}
+}
+
+func TestInitWarnsAboutCommittedDefaultAgent(t *testing.T) {
+	stubOpencode(t, "opencode v2.4.1\n")
+	root := newRepoDir(t)
+	run(t, root, "init", "-q")
+	args := []string{"--yes", "--orchestrator-model", "a/one", "--worker-model", "b/two", "--researcher-model", "c/three"}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Untracked, or tracked without default_agent: no warning.
+	write("opencode.jsonc", `{ "default_agent": "build" }`)
+	write("opencode.json", `{ "model": "a/one" }`)
+	run(t, root, "add", "opencode.json")
+	if out := runInit(t, root, "", args...); strings.Contains(out, "warning") {
+		t.Errorf("unexpected warning:\n%s", out)
+	}
+	run(t, root, "add", "opencode.jsonc")
+	if out := runInit(t, root, "", args...); !strings.Contains(out, "warning: opencode.jsonc sets default_agent") || strings.Contains(out, "opencode.json sets") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestDefaultDiff(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if got := defaultDiff(); got != "" {
+		t.Errorf("defaultDiff() = %q, want the loop", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hunk"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultDiff(); got != "hunk" {
+		t.Errorf("defaultDiff() = %q", got)
 	}
 }
 
@@ -215,6 +260,7 @@ func TestInitVariantPick(t *testing.T) {
 	stubOpencode(t, "opencode v2.4.1\n")
 	root := newRepoDir(t)
 	s := runInitTTY(t, root, map[string]string{
+		"Diff command":             diffLoop,
 		"Model for orchestrator":   "b/two",
 		"Variant for orchestrator": "high",
 		// worker starts on b/two and keeps the "default" variant
@@ -233,7 +279,7 @@ func TestInitVariantPick(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Agents["orchestrator"].Model != "b/two#high" || cfg.Agents["worker"].Model != "b/two" || cfg.Agents["researcher"].Model != "a/one" {
+	if cfg.DiffCommand != "" || cfg.Agents["orchestrator"].Model != "b/two#high" || cfg.Agents["worker"].Model != "b/two" || cfg.Agents["researcher"].Model != "a/one" {
 		t.Errorf("config = %+v", cfg)
 	}
 	if got := read(t, filepath.Join(root, ".opencode/agents/orchestrator.md")); !strings.Contains(got, "\nmodel: b/two#high\n") {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,11 @@ import (
 
 var agentNames = []string{"orchestrator", "worker", "researcher"}
 
-var diffChoices = []string{"lazygit", "hunk", "git diff"}
+// diffLoop stands for an empty diff_command: dispatch then runs its
+// git status / git diff --stat loop.
+const diffLoop = "git status loop"
+
+var diffChoices = []string{"lazygit", "hunk", diffLoop}
 
 // runOpencode runs the opencode binary in dir. Tests replace it so they do not need opencode.
 var runOpencode = func(dir string, args ...string) ([]byte, error) {
@@ -83,13 +88,14 @@ func checkOpencode() error {
 	return fmt.Errorf("opencode v2 or newer is required, found %q", strings.TrimSpace(string(out)))
 }
 
+// defaultDiff returns lazygit or hunk if installed, else "" for the built-in loop.
 func defaultDiff() string {
 	for _, c := range diffChoices[:2] {
 		if _, err := exec.LookPath(c); err == nil {
 			return c
 		}
 	}
-	return "git diff"
+	return ""
 }
 
 type initCmd struct {
@@ -257,8 +263,22 @@ func (c *initCmd) run(wd string) error {
 			return err
 		}
 	}
-	if err := excludeDelegate(p.Root); err != nil {
+	// .opencode/opencode.jsonc makes the orchestrator the default agent in the
+	// main repo only: excluded, it never reaches the worktrees.
+	if err := exclude(p.Root, ".delegate/", "/.opencode/opencode.jsonc"); err != nil {
 		return err
+	}
+	// A committed root config is in every worktree too and wins over
+	// <repo>-wt/opencode.jsonc there.
+	tracked, err := git(p.Root, "ls-files", "--", "opencode.json", "opencode.jsonc")
+	if err != nil {
+		return err
+	}
+	for _, f := range strings.Fields(tracked) {
+		if data, err := os.ReadFile(filepath.Join(p.Root, f)); err == nil && bytes.Contains(data, []byte(`"default_agent"`)) {
+			c.printf("warning: %s sets default_agent. It is committed, so it is in every worktree and\n"+
+				"overrides %s: workers would not start as the worker agent.\n", f, filepath.Join(p.WorktreesDir, "opencode.jsonc"))
+		}
 	}
 
 	// An existing config gives the defaults; flags still win.
@@ -272,8 +292,12 @@ func (c *initCmd) run(wd string) error {
 	if c.diff != "" {
 		cfg.DiffCommand = c.diff
 	} else if !c.yes {
-		if cfg.DiffCommand, err = c.pick("Diff command", diffChoices, cfg.DiffCommand, true); err != nil {
+		def := cmp.Or(cfg.DiffCommand, diffLoop)
+		if cfg.DiffCommand, err = c.pick("Diff command", diffChoices, def, true); err != nil {
 			return err
+		}
+		if cfg.DiffCommand == diffLoop {
+			cfg.DiffCommand = ""
 		}
 	}
 	var models map[string][]string
@@ -318,7 +342,7 @@ func (c *initCmd) run(wd string) error {
 	if err := c.write(p.CommitRulesPath, rules); err != nil {
 		return err
 	}
-	if err := c.write(filepath.Join(p.DelegateDir, "opencode.jsonc"), []byte("{ \"default_agent\": \"orchestrator\" }\n")); err != nil {
+	if err := c.write(filepath.Join(p.Root, ".opencode", "opencode.jsonc"), []byte("{ \"default_agent\": \"orchestrator\" }\n")); err != nil {
 		return err
 	}
 	for _, name := range agentNames {
@@ -348,23 +372,26 @@ func (c *initCmd) run(wd string) error {
 	return nil
 }
 
-// excludeDelegate adds .delegate/ to .git/info/exclude unless it is already there.
-func excludeDelegate(root string) error {
+// exclude adds each pattern to .git/info/exclude unless it is already there.
+func exclude(root string, patterns ...string) error {
 	path := filepath.Join(root, ".git", "info", "exclude")
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if slices.Contains(strings.Fields(string(data)), ".delegate/") {
-		return nil
-	}
 	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
 		data = append(data, '\n')
+	}
+	lines := strings.Fields(string(data))
+	for _, pat := range patterns {
+		if !slices.Contains(lines, pat) {
+			data = append(data, pat+"\n"...)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, ".delegate/\n"...), 0o644)
+	return os.WriteFile(path, data, 0o644)
 }
 
 func newInitCmd() *cobra.Command {
@@ -388,7 +415,7 @@ func newInitCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.BoolVarP(&c.yes, "yes", "y", false, "do not prompt: use flags and defaults, keep existing files")
 	f.BoolVar(&c.force, "force", false, "overwrite existing files without asking")
-	f.StringVar(&c.diff, "diff", "", "diff command run next to each worker (default: lazygit or hunk if installed, else git diff)")
+	f.StringVar(&c.diff, "diff", "", "diff command run next to each worker (default: lazygit or hunk if installed, else a git status loop)")
 	for _, name := range agentNames {
 		c.models[name] = f.String(name+"-model", "", "model for the "+name+" agent")
 	}
